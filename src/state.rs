@@ -1,5 +1,5 @@
 use glam::camera::rh::{proj::directx, view};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -8,6 +8,7 @@ use winit::{dpi::PhysicalSize, event_loop::OwnedDisplayHandle, window::Window};
 struct Instance {
     position: Vec3,
     rotation: Quat,
+    scale: Vec3,
 }
 
 #[repr(C)]
@@ -19,7 +20,7 @@ struct InstanceRaw {
 impl Instance {
     fn to_raw(&self) -> InstanceRaw {
         InstanceRaw {
-            model: Mat4::from_translation(self.position) * Mat4::from_quat(self.rotation),
+            model: Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.position),
         }
     }
 }
@@ -100,18 +101,27 @@ impl Camera {
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     view_proj: Mat4,
+    model: Mat4,
 }
 
 impl Uniforms {
     fn new() -> Self {
         Self {
             view_proj: Mat4::IDENTITY,
+            model: Mat4::IDENTITY,
         }
     }
-    fn update(&mut self, camera: &Camera, angle: f32) {
-        let model = Mat4::from_rotation_y(angle);
-        self.view_proj = camera.build_view_projection() * model;
+    fn update(&mut self, camera: &Camera, model: Mat4) {
+        self.view_proj = camera.build_view_projection();
+        self.model = model;
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct SkyUniforms {
+    inv_view_proj: Mat4,
+    camera_position: Vec4,
 }
 
 #[repr(C)]
@@ -147,9 +157,21 @@ impl Vertex {
         }
     }
 }
+#[rustfmt::skip]
+const PLANE_VERTICES: &[Vertex] = &[
+    Vertex { position: [-0.5, 0.0, -0.5], tex_coords: [0.0, 0.0], normal: [0.0, 1.0, 0.0] }, // 12: Top-left
+    Vertex { position: [-0.5, 0.0,  0.5], tex_coords: [0.0, 1.0], normal: [0.0, 1.0, 0.0] }, // 13: Bottom-left
+    Vertex { position: [ 0.5, 0.0,  0.5], tex_coords: [1.0, 1.0], normal: [0.0, 1.0, 0.0] }, // 14: Bottom-right
+    Vertex { position: [ 0.5, 0.0, -0.5], tex_coords: [1.0, 0.0], normal: [0.0, 1.0, 0.0] }, // 15: Top-right
+];
 
 #[rustfmt::skip]
-const VERTICES: &[Vertex] = &[
+const PLANE_INDICES: &[u16] = &[
+    0,  1,  2,  2,  3,  0,  // Front
+];
+
+#[rustfmt::skip]
+const CUBE_VERTICES: &[Vertex] = &[
      // Front face (+Z)
     Vertex { position: [-0.5,  0.5,  0.5], tex_coords: [0.0, 0.0], normal: [0.0, 0.0, 1.0] }, // 0: Top-left
     Vertex { position: [-0.5, -0.5,  0.5], tex_coords: [0.0, 1.0], normal: [0.0, 0.0, 1.0] }, // 1: Bottom-left
@@ -188,7 +210,7 @@ const VERTICES: &[Vertex] = &[
 ];
 
 #[rustfmt::skip]
-const INDICES: &[u16] = &[
+const CUBE_INDICES: &[u16] = &[
     0,  1,  2,  2,  3,  0,  // Front
     4,  5,  6,  6,  7,  4,  // Back
     8,  9,  10, 10, 11, 8,  // Top
@@ -196,6 +218,46 @@ const INDICES: &[u16] = &[
     16, 17, 18, 18, 19, 16, // Right
     20, 21, 22, 22, 23, 20, // Left,
 ];
+
+struct Mesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    num_indices: u32,
+    instance_buffer: wgpu::Buffer,
+    num_instances: u32,
+}
+
+impl Mesh {
+    fn new(
+        device: &wgpu::Device,
+        vertices: &[Vertex],
+        indices: &[u16],
+        instances: &[InstanceRaw],
+    ) -> Self {
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Mesh Vertex Buffer"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Mesh Index Buffer"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Mesh Instance Buffer"),
+            contents: bytemuck::cast_slice(&instances),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        Self {
+            vertex_buffer,
+            index_buffer,
+            num_indices: indices.len() as u32,
+            instance_buffer,
+            num_instances: instances.len() as u32,
+        }
+    }
+}
 
 pub struct State {
     window: Arc<Window>,
@@ -208,9 +270,6 @@ pub struct State {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    num_indices: u32,
     texture_bind_group: wgpu::BindGroup,
     uniforms: Uniforms,
     uniform_buffer: wgpu::Buffer,
@@ -222,10 +281,13 @@ pub struct State {
     pitch: f32,
     camera: Camera,
     depth_view: wgpu::TextureView,
-    instance_buffer: wgpu::Buffer,
-    num_instances: u32,
     fps_timer: f32,
     fps_frame: u32,
+    meshes: Vec<Mesh>,
+    sky_pipeline: wgpu::RenderPipeline,
+    sky_bind_group: wgpu::BindGroup,
+    sky_uniform_bind_group: wgpu::BindGroup,
+    sky_uniform_buffer: wgpu::Buffer,
 }
 
 impl State {
@@ -366,8 +428,187 @@ impl State {
             zfar: 1000.0,
         };
 
+        let hdr_bytes = include_bytes!("../assets/sky.hdr");
+
+        let hdr_image = image::load_from_memory_with_format(hdr_bytes, image::ImageFormat::Hdr)
+            .expect("Failed to load HDRI")
+            .to_rgba32f();
+
+        let (width, height) = hdr_image.dimensions();
+        let pixels = hdr_image.into_raw();
+
+        let hdr_pixels: Vec<half::f16> = pixels.into_iter().map(half::f16::from_f32).collect();
+
+        let hdr_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("HDRI Texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &hdr_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&hdr_pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 8), // 4 channels × 2 bytes
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let hdr_view = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let hdr_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("HDRI Sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let sky_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Sky Bind Group Layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let sky_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Sky Bind Group"),
+            layout: &sky_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&hdr_sampler),
+                },
+            ],
+        });
+
+        let sky_uniforms = SkyUniforms {
+            inv_view_proj: camera.build_view_projection().inverse(),
+            camera_position: camera.eye.extend(1.0),
+        };
+
+        let sky_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Sky Uniform Buffer"),
+            contents: bytemuck::bytes_of(&sky_uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let sky_uniform_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Sky Uniform Layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+
+        let sky_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Sky Uniform Bind Group"),
+            layout: &sky_uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: sky_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let sky_shader = device.create_shader_module(wgpu::include_wgsl!("sky.wgsl"));
+
+        let sky_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Sky Pipeline Layout"),
+            bind_group_layouts: &[Some(&sky_bind_group_layout), Some(&sky_uniform_layout)],
+            immediate_size: 0,
+        });
+
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Sky Pipeline"),
+            layout: Some(&sky_pipeline_layout),
+
+            vertex: wgpu::VertexState {
+                module: &sky_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let mut uniforms = Uniforms::new();
-        uniforms.update(&camera, 0.0);
+        uniforms.update(&camera, Mat4::IDENTITY);
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Uniform buffer"),
@@ -415,18 +656,12 @@ impl State {
                         Vec3::Y,
                         ((x * 7 + z * 13) as f32).to_radians(),
                     ),
+                    scale: Vec3::splat(1.0),
                 })
             })
             .collect();
 
         let instance_data: Vec<InstanceRaw> = instances.iter().map(Instance::to_raw).collect();
-        let num_instances = instance_data.len() as u32;
-
-        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Instance Buffer"),
-            contents: bytemuck::cast_slice(&instance_data),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
 
         let depth_view = create_depth_view(&device, &config);
 
@@ -477,18 +712,18 @@ impl State {
             multiview_mask: None,
             cache: None,
         });
+        let plane_instance = vec![Instance {
+            position: Vec3::new(0.0, -0.5, 0.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::splat(20.0),
+        }];
 
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Vertex Buffer"),
-            contents: bytemuck::cast_slice(&VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let plane_data: Vec<InstanceRaw> = plane_instance.iter().map(Instance::to_raw).collect();
 
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Index Buffer"),
-            contents: bytemuck::cast_slice(&INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let meshes = vec![
+            Mesh::new(&device, &CUBE_VERTICES, &CUBE_INDICES, &instance_data),
+            Mesh::new(&device, &PLANE_VERTICES, &PLANE_INDICES, &plane_data),
+        ];
 
         Self {
             window,
@@ -499,9 +734,6 @@ impl State {
             queue,
             config,
             pipeline,
-            vertex_buffer,
-            index_buffer,
-            num_indices: INDICES.len() as u32,
             texture_bind_group,
             uniforms,
             uniform_buffer,
@@ -513,10 +745,13 @@ impl State {
             pitch: 0.3,
             camera,
             depth_view,
-            instance_buffer,
-            num_instances,
             fps_frame: 0,
             fps_timer: 0.0,
+            meshes,
+            sky_pipeline,
+            sky_bind_group,
+            sky_uniform_bind_group,
+            sky_uniform_buffer,
         }
     }
 
@@ -573,19 +808,35 @@ impl State {
         self.last_frame = now;
         self.rotation += dt * 0.2;
 
-        let radius = 30.0;
+        let radius = 15.0;
         self.camera.eye = Vec3::new(
             radius * self.yaw.sin() * self.pitch.cos(),
             radius * self.pitch.sin(),
             radius * self.yaw.cos() * self.pitch.cos(),
         );
 
-        self.uniforms.update(&self.camera, self.rotation);
+        // self.uniforms.update(&self.camera, self.rotation);
+        // self.queue.write_buffer(
+        //     &self.uniform_buffer,
+        //     0,
+        //     bytemuck::cast_slice(&[self.uniforms]),
+        //)
+        self.uniforms.view_proj = self.camera.build_view_projection();
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
             bytemuck::cast_slice(&[self.uniforms]),
-        )
+        );
+        let sky_uniforms = SkyUniforms {
+            inv_view_proj: self.camera.build_view_projection().inverse(),
+            camera_position: self.camera.eye.extend(1.0),
+        };
+
+        self.queue.write_buffer(
+            &self.sky_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&sky_uniforms),
+        );
     }
 
     pub fn render(&mut self) {
@@ -637,13 +888,26 @@ impl State {
                 ..Default::default()
             });
 
+            // Draw sky first
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, &self.sky_bind_group, &[]);
+            pass.set_bind_group(1, &self.sky_uniform_bind_group, &[]);
+
+            pass.draw(0..3, 0..1);
+
+            // Draw normal meshes
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.texture_bind_group, &[]);
             pass.set_bind_group(1, &self.uniform_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..self.num_indices, 0, 0..self.num_instances);
+
+            for mesh in &self.meshes {
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
+
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+
+                pass.draw_indexed(0..mesh.num_indices, 0, 0..mesh.num_instances);
+            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));

@@ -2,7 +2,8 @@
 @group(0) @binding(1) var s_diffuse: sampler;
 
 struct Uniforms{
-    view_proj: mat4x4<f32>
+    view_proj: mat4x4<f32>,
+    model:mat4x4<f32>,
 }
 
 @group(1) @binding(0) var<uniform> uniforms: Uniforms; 
@@ -34,6 +35,7 @@ fn vs_main(model: VertexInput, instance: InstanceInput)->VertexOutput{
         instance.model_2,
         instance.model_3,
     );
+    // let model_matrix = uniforms.model;
 
     let normal_matrix = mat3x3<f32>(
         model_matrix[0].xyz,
