@@ -1,9 +1,15 @@
 use glam::camera::rh::{proj::directx, view};
 use glam::{Mat4, Quat, Vec3, Vec4};
+use std::collections::HashSet;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::{dpi::PhysicalSize, event_loop::OwnedDisplayHandle, window::Window};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::{
+    dpi::{PhysicalPosition, PhysicalSize},
+    event_loop::OwnedDisplayHandle,
+    window::{CursorGrabMode, Window},
+};
 
 struct Instance {
     position: Vec3,
@@ -94,6 +100,15 @@ impl Camera {
         let view = view::look_at_mat4(self.eye, self.target, self.up);
         let proj = directx::perspective(self.fovy, self.aspect, self.znear, self.zfar);
         proj * view
+    }
+
+    fn forward(&self, yaw: f32, pitch: f32) -> Vec3 {
+        Vec3::new(
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            -yaw.cos() * pitch.cos(),
+        )
+        .normalize()
     }
 }
 
@@ -275,8 +290,6 @@ pub struct State {
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     last_frame: std::time::Instant,
-    rotation: f32,
-    mouse_pressed: bool,
     yaw: f32,
     pitch: f32,
     camera: Camera,
@@ -288,6 +301,8 @@ pub struct State {
     sky_bind_group: wgpu::BindGroup,
     sky_uniform_bind_group: wgpu::BindGroup,
     sky_uniform_buffer: wgpu::Buffer,
+    keys: HashSet<KeyCode>,
+    mouse_pressed: bool,
 }
 
 impl State {
@@ -419,7 +434,7 @@ impl State {
         });
 
         let camera = Camera {
-            eye: Vec3::new(0.0, 0.0, 1.0),
+            eye: Vec3::new(0.0, 3.0, 15.0),
             target: Vec3::ZERO,
             up: Vec3::Y,
             aspect: config.width as f32 / config.height as f32,
@@ -437,7 +452,18 @@ impl State {
         let (width, height) = hdr_image.dimensions();
         let pixels = hdr_image.into_raw();
 
-        let hdr_pixels: Vec<half::f16> = pixels.into_iter().map(half::f16::from_f32).collect();
+        let hdr_pixels: Vec<half::f16> = pixels
+            .into_iter()
+            .map(|v| {
+                // Guard against NaNs and clamp to f16::MAX (65504.0) so the sun never overflows to Infinity
+                let clamped = if v.is_nan() {
+                    0.0
+                } else {
+                    v.clamp(0.0, 65504.0)
+                };
+                half::f16::from_f32(clamped)
+            })
+            .collect();
 
         let hdr_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("HDRI Texture"),
@@ -739,10 +765,8 @@ impl State {
             uniform_buffer,
             uniform_bind_group,
             last_frame: std::time::Instant::now(),
-            rotation: 0.0,
-            mouse_pressed: false,
             yaw: 0.0,
-            pitch: 0.3,
+            pitch: -0.2,
             camera,
             depth_view,
             fps_frame: 0,
@@ -752,6 +776,8 @@ impl State {
             sky_bind_group,
             sky_uniform_bind_group,
             sky_uniform_buffer,
+            keys: HashSet::new(),
+            mouse_pressed: false,
         }
     }
 
@@ -773,14 +799,60 @@ impl State {
     pub fn input(&mut self, event: &WindowEvent) -> bool {
         match event {
             WindowEvent::MouseInput {
-                state,
+                state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
-                self.mouse_pressed = *state == ElementState::Pressed;
+                self.set_mouse_capture(true);
                 true
             }
+
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    if key == KeyCode::Escape && event.state == ElementState::Pressed {
+                        self.set_mouse_capture(false);
+                    } else {
+                        match event.state {
+                            ElementState::Pressed => {
+                                self.keys.insert(key);
+                            }
+                            ElementState::Released => {
+                                self.keys.remove(&key);
+                            }
+                        }
+                    }
+                }
+                true
+            }
+
             _ => false,
+        }
+    }
+
+    pub fn set_mouse_capture(&mut self, captured: bool) {
+        let window = self.window();
+
+        if captured {
+            if !self.mouse_pressed {
+                let result = window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+
+                if result.is_ok() {
+                    window.set_cursor_visible(false);
+                    self.mouse_pressed = true;
+                }
+            }
+        } else if self.mouse_pressed {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+
+            let size = window.inner_size();
+            let center = PhysicalPosition::new(size.width as f64 / 2.0, size.height as f64 / 2.0);
+            let _ = window.set_cursor_position(center);
+
+            window.set_cursor_visible(true);
+
+            self.mouse_pressed = false;
         }
     }
 
@@ -788,13 +860,21 @@ impl State {
         if !self.mouse_pressed {
             return;
         }
-        let sensitivity = 0.005;
-        self.yaw -= dx as f32 * sensitivity;
-        self.pitch += dy as f32 * sensitivity;
+
+        let sensitivity = 0.002;
+
+        self.yaw += dx as f32 * sensitivity;
+        self.pitch -= dy as f32 * sensitivity;
+
         self.pitch = self.pitch.clamp(-1.5, 1.5);
     }
 
     pub fn update(&mut self) {
+        if self.mouse_pressed {
+            let size = self.window.inner_size();
+            let center = PhysicalPosition::new(size.width as f64 / 2.0, size.height as f64 / 2.0);
+            let _ = self.window.set_cursor_position(center);
+        }
         let now = std::time::Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
 
@@ -806,21 +886,49 @@ impl State {
             self.fps_timer = 0.0;
         }
         self.last_frame = now;
-        self.rotation += dt * 0.2;
 
-        let radius = 15.0;
-        self.camera.eye = Vec3::new(
-            radius * self.yaw.sin() * self.pitch.cos(),
-            radius * self.pitch.sin(),
-            radius * self.yaw.cos() * self.pitch.cos(),
-        );
+        let forward = self.camera.forward(self.yaw, self.pitch);
 
-        // self.uniforms.update(&self.camera, self.rotation);
-        // self.queue.write_buffer(
-        //     &self.uniform_buffer,
-        //     0,
-        //     bytemuck::cast_slice(&[self.uniforms]),
-        //)
+        let right = forward.cross(Vec3::Y).normalize();
+
+        let mut movement = Vec3::ZERO;
+
+        // Forward / backward
+        if self.keys.contains(&KeyCode::KeyW) {
+            movement += forward;
+        }
+        if self.keys.contains(&KeyCode::KeyS) {
+            movement -= forward;
+        }
+
+        // Left / right
+        if self.keys.contains(&KeyCode::KeyA) {
+            movement -= right;
+        }
+        if self.keys.contains(&KeyCode::KeyD) {
+            movement += right;
+        }
+
+        // Up / down
+        if self.keys.contains(&KeyCode::Space) {
+            movement += Vec3::Y;
+        }
+        if self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight) {
+            movement -= Vec3::Y;
+        }
+
+        // Normalize to prevent faster diagonal movement
+        if movement.length_squared() > 0.0 {
+            movement = movement.normalize();
+        }
+
+        let speed = 10.0;
+
+        self.camera.eye += movement * speed * dt;
+
+        // Update where the camera looks
+        self.camera.target = self.camera.eye + forward;
+
         self.uniforms.view_proj = self.camera.build_view_projection();
         self.queue.write_buffer(
             &self.uniform_buffer,

@@ -57,6 +57,30 @@ impl ApplicationHandler for App {
             return;
         };
 
+        if let WindowEvent::KeyboardInput {
+            event:
+                winit::event::KeyEvent {
+                    physical_key: winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::F11),
+                    state: winit::event::ElementState::Pressed,
+                    repeat: false,
+                    ..
+                },
+            ..
+        } = &event
+        {
+            let window = state.window();
+            let is_fullscreen = window.fullscreen().is_some();
+
+            window.set_fullscreen(if is_fullscreen {
+                None
+            } else {
+                Some(winit::window::Fullscreen::Borderless(
+                    window.current_monitor(),
+                ))
+            });
+            return;
+        }
+
         if state.input(&event) {
             return;
         }

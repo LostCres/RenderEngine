@@ -59,8 +59,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     );
 
     // Equirectangular mapping
-    let u = 1.0 - (atan2(direction.z, direction.x) / (2.0 * 3.14159265) + 0.5);
-    let v = 0.5 - asin(direction.y) / 3.14159265;
+    let u = atan2(direction.z, direction.x) / (2.0 * 3.14159265) + 0.5;
+    let v = 0.5 - asin(clamp(direction.y, -1.0, 1.0)) / 3.14159265;
 
     let uv = vec2<f32>(u, v);
 
@@ -71,12 +71,24 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         uv
     ).rgb;
 
-    
-    let exposure = 2.0;
-    let exposed = hdr_color * exposure;
-    
-    // Simple Reinhard tone mapping
-    let color = exposed / (exposed + vec3<f32>(1.0));
+    let exposure = 1.0;
+    var color = aces_tonemap(hdr_color * exposure);
 
     return vec4<f32>(color, 1.0);
+
+}
+
+fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+
+    return clamp(
+        (x * (a * x + b)) /
+        (x * (c * x + d) + e),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0)
+    );
 }
