@@ -1,1 +1,3 @@
 /target
+/src/test.wgsl
+/device_details.txt

@@ -1,3 +1,4 @@
+use crate::bvh;
 use crate::sky;
 use crate::texture::{create_texture_bind_group, create_texture_bind_group_layout};
 use glam::camera::rh::{proj::directx, view};
@@ -119,6 +120,7 @@ impl Camera {
 struct Uniforms {
     view_proj: Mat4,
     model: Mat4,
+    cam_pos: Vec4,
 }
 
 impl Uniforms {
@@ -126,11 +128,13 @@ impl Uniforms {
         Self {
             view_proj: Mat4::IDENTITY,
             model: Mat4::IDENTITY,
+            cam_pos: Vec4::ZERO,
         }
     }
     fn update(&mut self, camera: &Camera, model: Mat4) {
         self.view_proj = camera.build_view_projection();
         self.model = model;
+        self.cam_pos = camera.eye.extend(1.0);
     }
 }
 
@@ -250,6 +254,11 @@ struct Mesh {
     instance_buffer: wgpu::Buffer,
     num_instances: u32,
 
+    // Keep CPU-side geometry for building the scene BVH
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+    instances: Vec<InstanceRaw>,
+
     material_id: usize,
 }
 
@@ -264,17 +273,17 @@ impl Mesh {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Mesh Vertex Buffer"),
             contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
         });
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Mesh Index Buffer"),
             contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
         });
         let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Mesh Instance Buffer"),
             contents: bytemuck::cast_slice(&instances),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
         });
         Self {
             vertex_buffer,
@@ -283,6 +292,9 @@ impl Mesh {
             instance_buffer,
             num_instances: instances.len() as u32,
             material_id,
+            vertices: vertices.to_vec(),
+            indices: indices.to_vec(),
+            instances: instances.to_vec(),
         }
     }
 }
@@ -313,6 +325,7 @@ pub struct State {
     keys: HashSet<KeyCode>,
     mouse_pressed: bool,
     materials: Vec<Material>,
+    scene_shadow_bind_group: wgpu::BindGroup,
 }
 
 impl State {
@@ -407,52 +420,6 @@ impl State {
 
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pipeline layout"),
-            bind_group_layouts: &[
-                Some(&texture_bind_group_layout),
-                Some(&uniform_bind_group_layout),
-            ],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("triangle pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(Vertex::desc()), Some(InstanceRaw::desc())],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
         let brick_bind_group =
             create_texture_bind_group("ground", "assets/brick.png", &device, &queue);
         let ground_bind_group =
@@ -500,10 +467,10 @@ impl State {
         let plane_data: Vec<InstanceRaw> = plane_instance.iter().map(Instance::to_raw).collect();
 
         let (vertices, indices) =
-            crate::model_loader::load_gltf("assets/car.glb").expect("Failed to load OBJ");
+            crate::model_loader::load_obj("assets/tree.obj").expect("Failed to load model");
 
         let obj_instance = Instance {
-            position: Vec3::new(0.0, 2.0, 1.0),
+            position: Vec3::new(0.0, -0.5, 1.0),
             rotation: Quat::IDENTITY,
             scale: Vec3::splat(1.0),
         };
@@ -521,6 +488,145 @@ impl State {
             Mesh::new(&device, &PLANE_VERTICES, &PLANE_INDICES, &plane_data, 1),
             Mesh::new(&device, &vertices, &indices, &obj_instance_data, 0),
         ];
+
+        let (scene_vertices, scene_indices) = build_scene_geometry(&meshes);
+
+        let (scene_bvh, scene_triangles) =
+            bvh::create_bvh_buffers(&device, &scene_vertices, &scene_indices);
+
+        let scene_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Scene Shadow Vertices"),
+            contents: bytemuck::cast_slice(&scene_vertices),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let scene_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Scene Shadow Indices"),
+            contents: bytemuck::cast_slice(&scene_indices),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let shadow_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Scene Shadow Bind Group Layout"),
+                entries: &[
+                    // 0: Scene vertices
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    // 1: Scene indices
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    // 2: Scene BVH nodes
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    // 3: Scene BVH triangle IDs
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let scene_shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Scene Shadow Bind Group"),
+            layout: &shadow_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_vertex_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scene_index_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: scene_bvh.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: scene_triangles.as_entire_binding(),
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pipeline layout"),
+            bind_group_layouts: &[
+                Some(&texture_bind_group_layout),
+                Some(&uniform_bind_group_layout),
+                Some(&shadow_bind_group_layout),
+                Some(&sky.sky_bind_group_layout),
+            ],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("triangle pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(Vertex::desc()), Some(InstanceRaw::desc())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
 
         Self {
             window,
@@ -546,6 +652,7 @@ impl State {
             keys: HashSet::new(),
             mouse_pressed: false,
             materials,
+            scene_shadow_bind_group,
         }
     }
 
@@ -698,6 +805,7 @@ impl State {
         self.camera.target = self.camera.eye + forward;
 
         self.uniforms.view_proj = self.camera.build_view_projection();
+        self.uniforms.cam_pos = self.camera.eye.extend(1.0);
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
@@ -744,12 +852,7 @@ impl State {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.05,
-                            b: 0.08,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -774,11 +877,14 @@ impl State {
             // Draw normal meshes
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(1, &self.uniform_bind_group, &[]);
+            pass.set_bind_group(2, &self.scene_shadow_bind_group, &[]);
+            pass.set_bind_group(3, &self.sky.sky_bind_group, &[]);
 
             for mesh in &self.meshes {
                 let material = &self.materials[mesh.material_id];
 
                 pass.set_bind_group(0, &material.bind_group, &[]);
+
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
 
@@ -791,4 +897,39 @@ impl State {
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(frame);
     }
+}
+
+fn build_scene_geometry(meshes: &[Mesh]) -> (Vec<Vertex>, Vec<u32>) {
+    let mut scene_vertices = Vec::new();
+    let mut scene_indices = Vec::new();
+
+    for mesh in meshes {
+        for instance in &mesh.instances {
+            let model = instance.model;
+            let vertex_offset = scene_vertices.len() as u32;
+
+            // Transform every vertex into world space
+            for vertex in &mesh.vertices {
+                let mut world_vertex = *vertex;
+
+                let position = Vec3::from_array(vertex.position);
+                world_vertex.position = model.transform_point3(position).to_array();
+
+                // Normals are not used by the BVH, but transform them too
+                let normal = Vec3::from_array(vertex.normal);
+                world_vertex.normal = (model.inverse().transpose().transform_vector3(normal))
+                    .normalize()
+                    .to_array();
+
+                scene_vertices.push(world_vertex);
+            }
+
+            // Append triangles with the appropriate vertex offset
+            for &index in &mesh.indices {
+                scene_indices.push(vertex_offset + index);
+            }
+        }
+    }
+
+    (scene_vertices, scene_indices)
 }

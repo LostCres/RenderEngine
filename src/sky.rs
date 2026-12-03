@@ -16,6 +16,7 @@ pub struct Sky {
     pub sky_uniform_buffer: wgpu::Buffer,
     pub sky_uniform_bind_group: wgpu::BindGroup,
     pub sky_bind_group: wgpu::BindGroup,
+    pub sky_bind_group_layout: wgpu::BindGroupLayout,
 }
 
 pub fn setup_sky(
@@ -217,5 +218,6 @@ pub fn setup_sky(
         sky_uniform_buffer,
         sky_uniform_bind_group,
         sky_bind_group,
+        sky_bind_group_layout,
     }
 }
