@@ -1,4 +1,7 @@
+mod model_loader;
+mod sky;
 mod state;
+mod texture;
 
 use std::sync::Arc;
 
@@ -24,7 +27,11 @@ impl ApplicationHandler for App {
 
         let window = Arc::new(
             event_loop
-                .create_window(Window::default_attributes().with_title("Render Engine"))
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Render Engine")
+                        .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
+                )
                 .expect("failed to create the window"),
         );
 

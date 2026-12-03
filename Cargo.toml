@@ -12,3 +12,5 @@ half = { version = "2", features = ["bytemuck"] }
 pollster = "1.0.3"
 wgpu = "30.0.2"
 winit = "0.30.13"
+tobj = "4"
+gltf = { version = "1.4", features = ["import"] }
