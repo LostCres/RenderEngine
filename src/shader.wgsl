@@ -37,7 +37,6 @@ fn sample_environment(direction: vec3<f32>) -> vec3<f32> {
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
-    model: mat4x4<f32>,
     camera_pos: vec4<f32>,
     camera_forward: vec4<f32>,
 }
