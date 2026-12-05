@@ -1,4 +1,5 @@
 use crate::bvh;
+use crate::physix;
 use crate::sky;
 use crate::texture::{create_texture_bind_group, create_texture_bind_group_layout};
 use glam::camera::rh::{proj::directx, view};
@@ -283,7 +284,9 @@ impl Mesh {
         let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Mesh Instance Buffer"),
             contents: bytemuck::cast_slice(&instances),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
         });
         Self {
             vertex_buffer,
@@ -326,6 +329,8 @@ pub struct State {
     mouse_pressed: bool,
     materials: Vec<Material>,
     scene_shadow_bind_group: wgpu::BindGroup,
+    physics: physix::PhysicsWorld,
+    physics_accumulator: f32,
 }
 
 impl State {
@@ -424,6 +429,8 @@ impl State {
             create_texture_bind_group("ground", "assets/brick.png", &device, &queue);
         let ground_bind_group =
             create_texture_bind_group("ground", "assets/grass.png", &device, &queue);
+        let tree_bind_group =
+            create_texture_bind_group("tree", "assets/trunk.png", &device, &queue);
 
         let materials = vec![
             Material {
@@ -431,6 +438,9 @@ impl State {
             },
             Material {
                 bind_group: ground_bind_group,
+            },
+            Material {
+                bind_group: tree_bind_group,
             },
         ];
 
@@ -443,11 +453,11 @@ impl State {
                 (0..GRID).map(move |x| Instance {
                     position: Vec3::new(
                         (x - GRID / 2) as f32 * SPACING,
-                        0.0,
                         (z - GRID / 2) as f32 * SPACING,
+                        5.0,
                     ),
                     rotation: Quat::from_axis_angle(
-                        Vec3::Y,
+                        Vec3::Z,
                         ((x * 7 + z * 13) as f32).to_radians(),
                     ),
                     scale: Vec3::splat(1.0),
@@ -464,18 +474,44 @@ impl State {
             scale: Vec3::splat(PLANE_SCALE),
         }];
 
+        // One shared collision geometry for every cube.
+        let cube_geometry = Arc::new(physix::Geometry::new(&CUBE_VERTICES, &CUBE_INDICES));
+
+        // Create one physics body for each rendered cube instance.
+        let mut physics = physix::PhysicsWorld::new();
+
+        for instance in &cube_instances {
+            let body = physix::RigidBody::new(
+                Arc::clone(&cube_geometry),
+                instance.position,
+                instance.rotation,
+                instance.scale,
+                1.0, // mass
+            );
+
+            physics.add_body(body);
+        }
+
         let plane_data: Vec<InstanceRaw> = plane_instance.iter().map(Instance::to_raw).collect();
 
         let (vertices, indices) =
             crate::model_loader::load_obj("assets/tree.obj").expect("Failed to load model");
 
-        let obj_instance = Instance {
-            position: Vec3::new(0.0, -0.5, 1.0),
-            rotation: Quat::IDENTITY,
-            scale: Vec3::splat(1.0),
-        };
+        let obj_instance = vec![
+            Instance {
+                position: Vec3::new(0.0, -0.75, 1.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::splat(1.0),
+            },
+            Instance {
+                position: Vec3::new(7.0, -0.75, 10.0),
+                rotation: Quat::from_axis_angle(Vec3::Y, 45.0_f32.to_radians()),
+                scale: Vec3::splat(1.0),
+            },
+        ];
 
-        let obj_instance_data = [obj_instance.to_raw()];
+        let obj_instance_data: Vec<InstanceRaw> =
+            obj_instance.iter().map(Instance::to_raw).collect();
 
         let meshes = vec![
             Mesh::new(
@@ -486,7 +522,7 @@ impl State {
                 0,
             ),
             Mesh::new(&device, &PLANE_VERTICES, &PLANE_INDICES, &plane_data, 1),
-            Mesh::new(&device, &vertices, &indices, &obj_instance_data, 0),
+            Mesh::new(&device, &vertices, &indices, &obj_instance_data, 2),
         ];
 
         let (scene_vertices, scene_indices) = build_scene_geometry(&meshes);
@@ -653,6 +689,8 @@ impl State {
             mouse_pressed: false,
             materials,
             scene_shadow_bind_group,
+            physics,
+            physics_accumulator: 0.0,
         }
     }
 
@@ -751,17 +789,37 @@ impl State {
             let _ = self.window.set_cursor_position(center);
         }
         let now = std::time::Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32();
 
-        self.fps_timer += dt;
+        let frame_dt = (now - self.last_frame).as_secs_f32();
+
+        self.last_frame = now;
+
+        // Avoid a huge simulation step after a debugger pause or stall.
+        let dt = frame_dt.min(0.1);
+
+        self.fps_timer += frame_dt;
         self.fps_frame += 1;
+
         if self.fps_timer >= 1.0 {
             println!("FPS: {}", self.fps_frame);
+
             self.fps_frame = 0;
             self.fps_timer = 0.0;
         }
-        self.last_frame = now;
 
+        //physix
+
+        const FIXED_DT: f32 = 1.0 / 120.0;
+
+        self.physics_accumulator += dt;
+
+        while self.physics_accumulator >= FIXED_DT {
+            self.physics.step(FIXED_DT);
+
+            self.physics_accumulator -= FIXED_DT;
+        }
+
+        //movement
         let forward = self.camera.forward(self.yaw, self.pitch);
 
         let right = forward.cross(Vec3::Y).normalize();
@@ -804,6 +862,8 @@ impl State {
         // Update where the camera looks
         self.camera.target = self.camera.eye + forward;
 
+        //Uniforms
+
         self.uniforms.view_proj = self.camera.build_view_projection();
         self.uniforms.cam_pos = self.camera.eye.extend(1.0);
         self.queue.write_buffer(
@@ -820,6 +880,23 @@ impl State {
             &self.sky.sky_uniform_buffer,
             0,
             bytemuck::bytes_of(&sky_uniforms),
+        );
+
+        let instance_data: Vec<InstanceRaw> = self
+            .physics
+            .bodies
+            .iter()
+            .map(|body| InstanceRaw {
+                model: body.model_matrix(),
+            })
+            .collect();
+
+        let cube_mesh = &self.meshes[0];
+
+        self.queue.write_buffer(
+            &cube_mesh.instance_buffer,
+            0,
+            bytemuck::cast_slice(&instance_data),
         );
     }
 

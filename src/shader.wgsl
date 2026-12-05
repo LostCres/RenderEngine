@@ -402,7 +402,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Offset ray origin slightly to avoid self-intersection
     let shadow_origin = in.world_position + normal * 0.001;
 
-    let shadow = is_in_shadow(shadow_origin, light_dir,in);
+    //let shadow = is_in_shadow(shadow_origin, light_dir,in);
+    let shadow = false;
 
     let shadow_factor = select(0.0, 1.0, !shadow);
 

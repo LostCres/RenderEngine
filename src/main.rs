@@ -1,5 +1,6 @@
 mod bvh;
 mod model_loader;
+mod physix;
 mod sky;
 mod state;
 mod texture;
