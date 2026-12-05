@@ -6,9 +6,9 @@ use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct SkyUniforms {
-    inv_view_proj: Mat4,
-    camera_position: Vec4,
+pub struct SkyUniforms {
+    pub inv_view_proj: Mat4,
+    pub camera_position: Vec4,
 }
 
 pub struct Sky {

@@ -1,4 +1,3 @@
-use crate::bvh;
 use crate::sky;
 use crate::texture::{create_texture_bind_group, create_texture_bind_group_layout};
 use glam::camera::rh::{proj::directx, view};
@@ -88,6 +87,107 @@ fn create_depth_view(
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+const SHADOW_MAP_SIZE: u32 = 4096;
+const CASCADE_COUNT: usize = 3;
+const SHADOW_DISTANCE: f32 = 150.0;
+const SUN_DIRECTION: Vec3 = Vec3::new(0.4, 1.0, 0.3);
+
+struct ShadowMap {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowPassUniform {
+    light_view_proj: Mat4,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CascadedShadowUniform {
+    light_view_proj: [Mat4; CASCADE_COUNT],
+    splits: Vec4,
+    sun_dir: Vec4,
+}
+
+fn create_shadow_map(device: &wgpu::Device, index: usize) -> ShadowMap {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(match index {
+            0 => "CSM near depth map",
+            1 => "CSM middle depth map",
+            _ => "CSM far depth map",
+        }),
+        size: wgpu::Extent3d {
+            width: SHADOW_MAP_SIZE,
+            height: SHADOW_MAP_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    ShadowMap {
+        _texture: texture,
+        view,
+    }
+}
+
+fn cascade_splits(near: f32, far: f32) -> [f32; CASCADE_COUNT] {
+    let lambda = 0.65;
+    let mut splits = [0.0; CASCADE_COUNT];
+    for i in 1..=CASCADE_COUNT {
+        let fraction = i as f32 / CASCADE_COUNT as f32;
+        let logarithmic = near * (far / near).powf(fraction);
+        let uniform = near + (far - near) * fraction;
+        splits[i - 1] = lambda * logarithmic + (1.0 - lambda) * uniform;
+    }
+    splits
+}
+
+fn build_cascade_matrix(
+    camera: &Camera,
+    forward: Vec3,
+    sun_dir: &Vec3,
+    split_near: f32,
+    split_far: f32,
+) -> Mat4 {
+    let forward = forward.normalize();
+    let right = forward.cross(camera.up).normalize();
+    let up = right.cross(forward).normalize();
+    let mut corners = [Vec3::ZERO; 8];
+    let mut index = 0;
+    for distance in [split_near, split_far] {
+        let half_height = (camera.fovy * 0.5).tan() * distance;
+        let half_width = half_height * camera.aspect;
+        let center = camera.eye + forward * distance;
+        for y in [-1.0_f32, 1.0] {
+            for x in [-1.0_f32, 1.0] {
+                corners[index] = center + right * (x * half_width) + up * (y * half_height);
+                index += 1;
+            }
+        }
+    }
+
+    let center = corners.iter().copied().sum::<Vec3>() / 8.0;
+    let mut radius = corners
+        .iter()
+        .map(|p| p.distance(center))
+        .fold(0.0_f32, f32::max);
+    radius = (radius * 16.0).ceil() / 16.0;
+
+    // SUN_DIRECTION points from the surface toward the sun.
+    let light_eye = center + sun_dir * (radius * 2.0 + 10.0);
+    let light_view = view::look_at_mat4(light_eye, center, Vec3::Y);
+    let light_projection =
+        directx::orthographic(-radius, radius, -radius, radius, 0.1, radius * 4.0 + 20.0);
+    light_projection * light_view
+}
+
 pub struct Camera {
     pub eye: Vec3,
     target: Vec3,
@@ -121,6 +221,7 @@ struct Uniforms {
     view_proj: Mat4,
     model: Mat4,
     cam_pos: Vec4,
+    camera_forward: Vec4,
 }
 
 impl Uniforms {
@@ -129,20 +230,15 @@ impl Uniforms {
             view_proj: Mat4::IDENTITY,
             model: Mat4::IDENTITY,
             cam_pos: Vec4::ZERO,
+            camera_forward: Vec4::NEG_Z,
         }
     }
     fn update(&mut self, camera: &Camera, model: Mat4) {
         self.view_proj = camera.build_view_projection();
         self.model = model;
         self.cam_pos = camera.eye.extend(1.0);
+        self.camera_forward = (camera.target - camera.eye).normalize().extend(0.0);
     }
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct SkyUniforms {
-    inv_view_proj: Mat4,
-    camera_position: Vec4,
 }
 
 #[repr(C)]
@@ -254,11 +350,6 @@ struct Mesh {
     instance_buffer: wgpu::Buffer,
     num_instances: u32,
 
-    // Keep CPU-side geometry for building the scene BVH
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
-    instances: Vec<InstanceRaw>,
-
     material_id: usize,
 }
 
@@ -292,9 +383,6 @@ impl Mesh {
             instance_buffer,
             num_instances: instances.len() as u32,
             material_id,
-            vertices: vertices.to_vec(),
-            indices: indices.to_vec(),
-            instances: instances.to_vec(),
         }
     }
 }
@@ -325,7 +413,14 @@ pub struct State {
     keys: HashSet<KeyCode>,
     mouse_pressed: bool,
     materials: Vec<Material>,
-    scene_shadow_bind_group: wgpu::BindGroup,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_maps: Vec<ShadowMap>,
+    shadow_bind_group: wgpu::BindGroup,
+    shadow_uniform_buffers: Vec<wgpu::Buffer>,
+    shadow_uniform_bind_groups: Vec<wgpu::BindGroup>,
+    csm_uniform_buffer: wgpu::Buffer,
+    sun_dir: Vec3,
+    sun_angle: f32,
 }
 
 impl State {
@@ -370,6 +465,8 @@ impl State {
         surface.configure(&device, &config);
 
         let texture_bind_group_layout = create_texture_bind_group_layout(&device);
+
+        let depth_view = create_depth_view(&device, &config);
 
         let camera = Camera {
             eye: Vec3::new(0.0, 3.0, 15.0),
@@ -416,14 +513,12 @@ impl State {
             }],
         });
 
-        let depth_view = create_depth_view(&device, &config);
-
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-
         let brick_bind_group =
-            create_texture_bind_group("ground", "assets/brick.png", &device, &queue);
+            create_texture_bind_group("brick", "assets/brick.png", &device, &queue);
         let ground_bind_group =
             create_texture_bind_group("ground", "assets/grass.png", &device, &queue);
+        let trunk_bind_group =
+            create_texture_bind_group("tree", "assets/trunk.png", &device, &queue);
 
         let materials = vec![
             Material {
@@ -431,6 +526,9 @@ impl State {
             },
             Material {
                 bind_group: ground_bind_group,
+            },
+            Material {
+                bind_group: trunk_bind_group,
             },
         ];
 
@@ -468,14 +566,28 @@ impl State {
 
         let (vertices, indices) =
             crate::model_loader::load_obj("assets/tree.obj").expect("Failed to load model");
+        let obj_instances: Vec<Instance> = (0..4)
+            .flat_map(|z| {
+                (0..4).map(move |x| Instance {
+                    position: Vec3::new((x - 4 / 2) as f32 * 9.0, -0.75, (z - 4 / 2) as f32 * 9.0),
+                    rotation: Quat::from_axis_angle(
+                        Vec3::Y,
+                        ((x * 7 + z * 13) as f32).to_radians(),
+                    ),
+                    scale: Vec3::splat(1.0),
+                })
+            })
+            .collect();
+        let obj_instance_data: Vec<InstanceRaw> =
+            obj_instances.iter().map(Instance::to_raw).collect();
 
-        let obj_instance = Instance {
-            position: Vec3::new(0.0, -0.5, 1.0),
-            rotation: Quat::IDENTITY,
-            scale: Vec3::splat(1.0),
-        };
+        // let obj_instance = Instance {
+        //     position: Vec3::new(0.0, -0.75, 1.0),
+        //     rotation: Quat::IDENTITY,
+        //     scale: Vec3::splat(1.0),
+        // };
 
-        let obj_instance_data = [obj_instance.to_raw()];
+        // let obj_instance_data = [obj_instance.to_raw()];
 
         let meshes = vec![
             Mesh::new(
@@ -486,69 +598,161 @@ impl State {
                 0,
             ),
             Mesh::new(&device, &PLANE_VERTICES, &PLANE_INDICES, &plane_data, 1),
-            Mesh::new(&device, &vertices, &indices, &obj_instance_data, 0),
+            Mesh::new(&device, &vertices, &indices, &obj_instance_data, 2),
         ];
 
-        let (scene_vertices, scene_indices) = build_scene_geometry(&meshes);
+        let shadow_maps: Vec<ShadowMap> = (0..CASCADE_COUNT)
+            .map(|i| create_shadow_map(&device, i))
+            .collect();
 
-        let (scene_bvh, scene_triangles) =
-            bvh::create_bvh_buffers(&device, &scene_vertices, &scene_indices);
-
-        let scene_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Scene Shadow Vertices"),
-            contents: bytemuck::cast_slice(&scene_vertices),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
-        let scene_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Scene Shadow Indices"),
-            contents: bytemuck::cast_slice(&scene_indices),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
-        let shadow_bind_group_layout =
+        let shadow_pass_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Scene Shadow Bind Group Layout"),
+                label: Some("Shadow pass uniform layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+
+        let shadow_uniform_buffers: Vec<wgpu::Buffer> = (0..CASCADE_COUNT)
+            .map(|_| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Cascade light view-projection"),
+                    contents: bytemuck::bytes_of(&ShadowPassUniform {
+                        light_view_proj: Mat4::IDENTITY,
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                })
+            })
+            .collect();
+
+        let shadow_uniform_bind_groups: Vec<wgpu::BindGroup> = shadow_uniform_buffers
+            .iter()
+            .map(|buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Shadow pass bind group"),
+                    layout: &shadow_pass_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                })
+            })
+            .collect();
+
+        let shadow_shader = device.create_shader_module(wgpu::include_wgsl!("shadow.wgsl"));
+
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Shadow pipeline layout"),
+                bind_group_layouts: &[Some(&shadow_pass_layout)],
+                immediate_size: 0,
+            });
+
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Directional shadow depth pipeline"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[Some(Vertex::desc()), Some(InstanceRaw::desc())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Shadow comparison sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let csm_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Cascaded shadow uniforms"),
+            contents: bytemuck::bytes_of(&CascadedShadowUniform {
+                light_view_proj: [Mat4::IDENTITY; CASCADE_COUNT],
+                splits: Vec4::ZERO,
+                sun_dir: SUN_DIRECTION.extend(1.0),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let shadow_sampling_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("CSM sampling bind group layout"),
                 entries: &[
-                    // 0: Scene vertices
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
                         visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
                         },
                         count: None,
                     },
-                    // 1: Scene indices
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
                         visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
                         },
                         count: None,
                     },
-                    // 2: Scene BVH nodes
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
                         visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
                         },
                         count: None,
                     },
-                    // 3: Scene BVH triangle IDs
                     wgpu::BindGroupLayoutEntry {
                         binding: 3,
                         visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
                             min_binding_size: None,
                         },
@@ -557,25 +761,29 @@ impl State {
                 ],
             });
 
-        let scene_shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Scene Shadow Bind Group"),
-            layout: &shadow_bind_group_layout,
+        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("CSM shadow maps"),
+            layout: &shadow_sampling_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: scene_vertex_buffer.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&shadow_maps[0].view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: scene_index_buffer.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&shadow_maps[1].view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: scene_bvh.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&shadow_maps[2].view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: scene_triangles.as_entire_binding(),
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: csm_uniform_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -585,11 +793,13 @@ impl State {
             bind_group_layouts: &[
                 Some(&texture_bind_group_layout),
                 Some(&uniform_bind_group_layout),
-                Some(&shadow_bind_group_layout),
+                Some(&shadow_sampling_layout),
                 Some(&sky.sky_bind_group_layout),
             ],
             immediate_size: 0,
         });
+
+        let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("triangle pipeline"),
@@ -652,7 +862,14 @@ impl State {
             keys: HashSet::new(),
             mouse_pressed: false,
             materials,
-            scene_shadow_bind_group,
+            shadow_pipeline,
+            shadow_maps,
+            shadow_bind_group,
+            shadow_uniform_buffers,
+            shadow_uniform_bind_groups,
+            csm_uniform_buffer,
+            sun_dir: SUN_DIRECTION,
+            sun_angle: 1.0,
         }
     }
 
@@ -806,14 +1023,50 @@ impl State {
 
         self.uniforms.view_proj = self.camera.build_view_projection();
         self.uniforms.cam_pos = self.camera.eye.extend(1.0);
+        self.uniforms.camera_forward = forward.extend(0.0);
+
+        self.sun_angle += dt * 0.001;
+
+        self.sun_dir = Vec3::new(self.sun_angle.cos(), self.sun_angle.sin(), 0.3).normalize();
+
+        let splits = cascade_splits(self.camera.znear, SHADOW_DISTANCE);
+        let mut cascade_uniform = CascadedShadowUniform {
+            light_view_proj: [Mat4::IDENTITY; CASCADE_COUNT],
+            splits: Vec4::new(splits[0], splits[1], splits[2], 0.0),
+            sun_dir: self.sun_dir.extend(1.0),
+        };
+        let mut split_near = self.camera.znear;
+        for cascade in 0..CASCADE_COUNT {
+            let matrix = build_cascade_matrix(
+                &self.camera,
+                forward,
+                &self.sun_dir,
+                split_near,
+                splits[cascade],
+            );
+            cascade_uniform.light_view_proj[cascade] = matrix;
+            self.queue.write_buffer(
+                &self.shadow_uniform_buffers[cascade],
+                0,
+                bytemuck::bytes_of(&ShadowPassUniform {
+                    light_view_proj: matrix,
+                }),
+            );
+            split_near = splits[cascade];
+        }
+        self.queue.write_buffer(
+            &self.csm_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&cascade_uniform),
+        );
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
             bytemuck::cast_slice(&[self.uniforms]),
         );
-        let sky_uniforms = SkyUniforms {
+        let sky_uniforms = sky::SkyUniforms {
             inv_view_proj: self.camera.build_view_projection().inverse(),
-            camera_position: self.camera.eye.extend(1.0),
+            camera_position: self.camera.eye.extend(self.sun_dir.y),
         };
 
         self.queue.write_buffer(
@@ -843,6 +1096,32 @@ impl State {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame encoder"),
             });
+
+        // Render scene depth from the sun for each camera-frustum cascade.
+        for cascade in 0..CASCADE_COUNT {
+            let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("CSM depth pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_maps[cascade].view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            shadow_pass.set_pipeline(&self.shadow_pipeline);
+            shadow_pass.set_bind_group(0, &self.shadow_uniform_bind_groups[cascade], &[]);
+            for mesh in &self.meshes {
+                shadow_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                shadow_pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
+                shadow_pass
+                    .set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                shadow_pass.draw_indexed(0..mesh.num_indices, 0, 0..mesh.num_instances);
+            }
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -877,7 +1156,7 @@ impl State {
             // Draw normal meshes
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(1, &self.uniform_bind_group, &[]);
-            pass.set_bind_group(2, &self.scene_shadow_bind_group, &[]);
+            pass.set_bind_group(2, &self.shadow_bind_group, &[]);
             pass.set_bind_group(3, &self.sky.sky_bind_group, &[]);
 
             for mesh in &self.meshes {
@@ -897,39 +1176,4 @@ impl State {
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(frame);
     }
-}
-
-fn build_scene_geometry(meshes: &[Mesh]) -> (Vec<Vertex>, Vec<u32>) {
-    let mut scene_vertices = Vec::new();
-    let mut scene_indices = Vec::new();
-
-    for mesh in meshes {
-        for instance in &mesh.instances {
-            let model = instance.model;
-            let vertex_offset = scene_vertices.len() as u32;
-
-            // Transform every vertex into world space
-            for vertex in &mesh.vertices {
-                let mut world_vertex = *vertex;
-
-                let position = Vec3::from_array(vertex.position);
-                world_vertex.position = model.transform_point3(position).to_array();
-
-                // Normals are not used by the BVH, but transform them too
-                let normal = Vec3::from_array(vertex.normal);
-                world_vertex.normal = (model.inverse().transpose().transform_vector3(normal))
-                    .normalize()
-                    .to_array();
-
-                scene_vertices.push(world_vertex);
-            }
-
-            // Append triangles with the appropriate vertex offset
-            for &index in &mesh.indices {
-                scene_indices.push(vertex_offset + index);
-            }
-        }
-    }
-
-    (scene_vertices, scene_indices)
 }

@@ -39,6 +39,7 @@ struct Uniforms {
     view_proj: mat4x4<f32>,
     model: mat4x4<f32>,
     camera_pos: vec4<f32>,
+    camera_forward: vec4<f32>,
 }
 
 @group(1) @binding(0)
@@ -46,264 +47,71 @@ var<uniform> uniforms: Uniforms;
 
 
 // ============================================================
-// SHADOW STORAGE BUFFERS
+// CASCADED SHADOW MAPS
 // ============================================================
 
-// Vertex buffer: 8 floats per vertex
-// position (3), tex_coords (2), normal (3)
-
-struct BvhNode {
-    min: vec3<f32>,
-    left_first: u32,
-
-    max: vec3<f32>,
-    right_child: u32,
-
-    tri_count: u32,
-    padding: array<u32, 3>,
+struct CascadedShadowUniforms {
+    light_view_proj: array<mat4x4<f32>, 3>,
+    splits: vec4<f32>,
+    sun_dir: vec4<f32>,
 };
 
-@group(2) @binding(0)
-var<storage, read> scene_vertex_data: array<f32>;
+@group(2) @binding(0) var shadow_map_near: texture_depth_2d;
+@group(2) @binding(1) var shadow_map_middle: texture_depth_2d;
+@group(2) @binding(2) var shadow_map_far: texture_depth_2d;
+@group(2) @binding(3) var shadow_sampler: sampler_comparison;
+@group(2) @binding(4) var<uniform> csm: CascadedShadowUniforms;
 
-@group(2) @binding(1)
-var<storage, read> scene_indices: array<u32>;
+fn sample_cascade(
+    shadow_map: texture_depth_2d,
+    light_view_proj: mat4x4<f32>,
+    world_position: vec3<f32>
+) -> f32 {
+    let light_clip = light_view_proj * vec4<f32>(world_position, 1.0);
+    let ndc = light_clip.xyz / light_clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
 
-@group(2) @binding(2)
-var<storage, read> bvh_nodes: array<BvhNode>;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 ||
+        ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
 
-@group(2) @binding(3)
-var<storage, read> bvh_triangle_ids: array<u32>;
-
-
-// ============================================================
-// GET VERTEX POSITION
-// ============================================================
-
-fn get_scene_vertex_position(index: u32) -> vec3<f32> {
-    let base = index * 8u;
-
-    return vec3<f32>(
-        scene_vertex_data[base],
-        scene_vertex_data[base + 1u],
-        scene_vertex_data[base + 2u]
-    );
-}
-
-fn ray_aabb(
-    origin: vec3<f32>,
-    direction: vec3<f32>,
-    box_min: vec3<f32>,
-    box_max: vec3<f32>
-) -> bool {
-    var t_min = 0.001;
-    var t_max = 1e30;
-
-    for (var axis = 0u; axis < 3u; axis++) {
-        if (abs(direction[axis]) < 0.000001) {
-            if (
-                origin[axis] < box_min[axis] ||
-                origin[axis] > box_max[axis]
-            ) {
-                return false;
-            }
-        } else {
-            let t1 = (box_min[axis] - origin[axis]) / direction[axis];
-            let t2 = (box_max[axis] - origin[axis]) / direction[axis];
-
-            t_min = max(t_min, min(t1, t2));
-            t_max = min(t_max, max(t1, t2));
-
-            if (t_max < t_min) {
-                return false;
-            }
+    let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));
+    let compare_depth = ndc.z - 0.0015;
+    var visibility = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            visibility += textureSampleCompare(
+                shadow_map, shadow_sampler,
+                uv + vec2<f32>(f32(x), f32(y)) * texel,
+                compare_depth
+            );
         }
     }
-
-    return true;
+    return visibility / 9.0;
 }
 
+struct ShadowResult {
+    factor: f32,
+    debug_color: vec3<f32>,
+};
 
-// ============================================================
-// RAY-TRIANGLE INTERSECTION
-// Moller-Trumbore algorithm
-// ============================================================
-
-fn ray_triangle(
-    origin: vec3<f32>,
-    direction: vec3<f32>,
-    v0: vec3<f32>,
-    v1: vec3<f32>,
-    v2: vec3<f32>,
-    max_t: f32
-) -> bool {
-    let edge1 = v1 - v0;
-    let edge2 = v2 - v0;
-
-    let h = cross(direction, edge2);
-    let a = dot(edge1, h);
-
-    if abs(a) < 0.000001 {
-        return false;
+fn calculate_shadow(world_position: vec3<f32>, view_depth: f32) -> ShadowResult {
+    if (view_depth <= csm.splits.x) {
+        let shadow = sample_cascade(shadow_map_near, csm.light_view_proj[0], world_position);
+        return ShadowResult(shadow, vec3<f32>(1.0, 0.2, 0.2)); // Red: Near
     }
-
-    let f = 1.0 / a;
-    let s = origin - v0;
-
-    let u = f * dot(s, h);
-
-    if u < 0.0 || u > 1.0 {
-        return false;
+    if (view_depth <= csm.splits.y) {
+        let shadow = sample_cascade(shadow_map_middle, csm.light_view_proj[1], world_position);
+        return ShadowResult(shadow, vec3<f32>(0.2, 1.0, 0.2)); // Green: Middle
     }
-
-    let q = cross(s, edge1);
-    let v = f * dot(direction, q);
-
-    if v < 0.0 || u + v > 1.0 {
-        return false;
+    if (view_depth <= csm.splits.z) {
+        let shadow = sample_cascade(shadow_map_far, csm.light_view_proj[2], world_position);
+        return ShadowResult(shadow, vec3<f32>(0.2, 0.4, 1.0)); // Blue: Far
     }
-
-    let t = f * dot(edge2, q);
-
-    return t > 0.001 && t < max_t;
+    return ShadowResult(1.0, vec3<f32>(1.0, 1.0, 0.2)); // Yellow: Out of range
 }
 
-
-// ============================================================
-// SHADOW TEST
-// Checks every triangle of every cube instance
-// ============================================================
-fn ray_sphere(
-    origin: vec3<f32>,
-    direction: vec3<f32>,
-    center: vec3<f32>,
-    radius: f32
-) -> bool {
-
-    let oc = origin - center;
-
-    let b = dot(oc, direction);
-    let c = dot(oc, oc) - radius * radius;
-
-    let h = b * b - c;
-
-    if h < 0.0 {
-        return false;
-    }
-
-    let t = -b + sqrt(h);
-
-    return t > 0.001;
-}
-
-// Transform a world-space point into instance-local space.
-fn world_to_local_point(
-    model: mat4x4<f32>,
-    world_point: vec3<f32>
-) -> vec3<f32> {
-    let a = model[0].xyz;
-    let b = model[1].xyz;
-    let c = model[2].xyz;
-
-    let p = world_point - model[3].xyz;
-
-    let determinant = dot(a, cross(b, c));
-
-    return vec3<f32>(
-        dot(p, cross(b, c)),
-        dot(p, cross(c, a)),
-        dot(p, cross(a, b))
-    ) / determinant;
-}
-
-// Transform a world-space direction into instance-local space.
-fn world_to_local_direction(
-    model: mat4x4<f32>,
-    world_direction: vec3<f32>
-) -> vec3<f32> {
-    let a = model[0].xyz;
-    let b = model[1].xyz;
-    let c = model[2].xyz;
-
-    let determinant = dot(a, cross(b, c));
-
-    return vec3<f32>(
-        dot(world_direction, cross(b, c)),
-        dot(world_direction, cross(c, a)),
-        dot(world_direction, cross(a, b))
-    ) / determinant;
-}
-
-fn is_in_shadow(
-    origin: vec3<f32>,
-    direction: vec3<f32>,
-    in: VertexOutput
-) -> bool {
-    let dist = distance(in.world_position, in.camera_pos);
-
-    // Skip shadow map sampling completely when far away
-    if (dist >= min(max(30,in.camera_pos.y*10),80)) {
-        return false;
-    }
-    var stack: array<u32, 64>;
-    var stack_size = 1u;
-
-    // BVH root
-    stack[0] = 0u;
-
-    while (stack_size > 0u) {
-        stack_size -= 1u;
-
-        let node_index = stack[stack_size];
-        let node = bvh_nodes[node_index];
-
-        // Skip nodes the ray doesn't intersect
-        if !ray_aabb(origin, direction, node.min, node.max) {
-            continue;
-        }
-
-        // Leaf node
-        if node.tri_count > 0u {
-            for (var i = 0u; i < node.tri_count; i++) {
-                let triangle_id =
-                    bvh_triangle_ids[node.left_first + i];
-
-                let index_base = triangle_id * 3u;
-
-                let i0 = scene_indices[index_base];
-                let i1 = scene_indices[index_base + 1u];
-                let i2 = scene_indices[index_base + 2u];
-
-                let v0 = get_scene_vertex_position(i0);
-                let v1 = get_scene_vertex_position(i1);
-                let v2 = get_scene_vertex_position(i2);
-
-                if ray_triangle(
-                    origin,
-                    direction,
-                    v0,
-                    v1,
-                    v2,
-                    1e30
-                ) {
-                    return true;
-                }
-            }
-        }
-        // Internal node
-        else {
-            if stack_size + 2u <= 64u {
-                stack[stack_size] = node.left_first;
-                stack_size += 1u;
-
-                stack[stack_size] = node.right_child;
-                stack_size += 1u;
-            }
-        }
-    }
-
-    return false;
-}
 
 
 // ============================================================
@@ -333,7 +141,7 @@ struct VertexOutput {
     @location(0) tex_coords: vec2<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) world_position: vec3<f32>,
-    @location(3) camera_pos: vec3<f32>,
+    @location(4) view_depth: f32,
 }
 
 
@@ -368,7 +176,7 @@ fn vs_main(
     out.tex_coords = model.tex_coords;
     out.world_normal = normal_matrix * model.normal;
     out.world_position = world_position.xyz;
-    out.camera_pos = uniforms.camera_pos.xyz;
+    out.view_depth = dot(world_position.xyz - uniforms.camera_pos.xyz, uniforms.camera_forward.xyz);
 
     out.clip_position = uniforms.view_proj * world_position;
 
@@ -389,7 +197,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         in.tex_coords
     );
 
-    let light_dir = normalize(vec3<f32>(0.4, 1.0, 0.3));
+    let light_dir = normalize(csm.sun_dir.xyz);
 
     let normal = normalize(in.world_normal);
 
@@ -397,23 +205,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let ambient_color = sample_environment(normal);
 
-    let ambient = ambient_color * 0.3;
+    //clamped bcz of sun in texture
+    let ambient = clamp(ambient_color.rgb,vec3(0.0),vec3(1.0))  * 0.3 * max(csm.sun_dir.y,0.1);
 
-    // Offset ray origin slightly to avoid self-intersection
-    let shadow_origin = in.world_position + normal * 0.001;
+    let shadow = calculate_shadow(in.world_position, in.view_depth);
+    var shadow_factor = shadow.factor;
 
-    let shadow = is_in_shadow(shadow_origin, light_dir,in);
-
-    let shadow_factor = select(0.0, 1.0, !shadow);
+    if (csm.sun_dir.y < 0.0)
+    {
+        shadow_factor = 0.0;
+    }
 
     let lighting = ambient + vec3<f32>(
-        diffuse * shadow_factor
-    );
+        diffuse * shadow_factor 
+    ) * max(csm.sun_dir.y,0.0);
+
+    let debug = vec3(1.0);//shadow.debug_color;
 
     let exposure = 2.0;
     var color = tonemap((
         object_color.rgb * lighting * exposure
-    ));
+    )) * debug;
 
     return vec4<f32>(
         color,

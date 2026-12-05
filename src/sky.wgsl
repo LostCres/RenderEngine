@@ -71,8 +71,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         uv
     ).rgb;
 
+    //custom sky shader
+    // let a = 0.7 * (direction.y + 1.0);
+    // let hdr_color=   (1.0 - a) * vec3(1.0, 1.0, 1.0) + a * vec3(0.3, 0.5, 1.0);
+
     let exposure = 2.0;
-    var color = tonemap(hdr_color * exposure);
+    var color = tonemap(hdr_color * exposure * max(sky.camera_position.w,0.1));
 
     return vec4<f32>(color, 1.0);
 
